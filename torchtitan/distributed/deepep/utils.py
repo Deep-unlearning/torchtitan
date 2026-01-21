@@ -360,29 +360,44 @@ class PrimusTurboDeepepManager:
     ) -> torch.Tensor:
         """Unpermute with padding handling for empty expert fix."""
         num_tokens, hidden = self.hidden_shape_before_permute
-        device = hidden_states.device
+        use_fused_weighted_scatter = (
+            self.fused_weighted_scatter_add
+            and not self.score_before_experts
+            and self.permuted_probs_for_combine is not None
+        )
+        weights = self.permuted_probs_for_combine if use_fused_weighted_scatter else None
 
         if getattr(self, "_has_padding", False):
             # Extra row for padding tokens
-            output = torch.zeros(
-                num_tokens + 1, hidden, dtype=hidden_states.dtype, device=device
-            )
-            output.scatter_add_(
-                0,
-                self.reversed_mapping_for_combine.unsqueeze(1).expand(-1, hidden),
-                hidden_states,
-            )
+            restore_shape = torch.Size((num_tokens + 1, hidden))
+            if weights is None:
+                output = unpermute(
+                    hidden_states,
+                    self.reversed_mapping_for_combine,
+                    restore_shape,
+                )
+            else:
+                output = unpermute(
+                    hidden_states,
+                    self.reversed_mapping_for_combine,
+                    restore_shape,
+                    weights=weights,
+                )
             return output[:-1]  # Remove padding row
         else:
-            output = torch.zeros(
-                num_tokens, hidden, dtype=hidden_states.dtype, device=device
-            )
-            output.scatter_add_(
-                0,
-                self.reversed_mapping_for_combine.unsqueeze(1).expand(-1, hidden),
+            restore_shape = torch.Size((num_tokens, hidden))
+            if weights is None:
+                return unpermute(
+                    hidden_states,
+                    self.reversed_mapping_for_combine,
+                    restore_shape,
+                )
+            return unpermute(
                 hidden_states,
+                self.reversed_mapping_for_combine,
+                restore_shape,
+                weights=weights,
             )
-            return output
 
     def get_permuted_hidden_states_by_experts(
         self, hidden_states: torch.Tensor
@@ -505,6 +520,9 @@ class PrimusTurboDeepepManager:
 
         if self.router_dtype == "fp64":
             permuted_probs = permuted_probs.to(torch.float64)
+
+        if self.fused_weighted_scatter_add and not self.score_before_experts:
+            self.permuted_probs_for_combine = permuted_probs
 
         return permuted_input, permuted_probs
 
